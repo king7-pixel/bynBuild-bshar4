@@ -1,0 +1,121 @@
+name: Build BSHAR Quran APK
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.29.3"
+          channel: stable
+          cache: true
+
+      - name: Generate Android project
+        run: flutter create --platforms=android .
+
+      - name: Remove unused test directory
+        run: rm -rf test
+
+      - name: Add Android internet permission safely
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+
+          android_ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android_ns)
+
+          permission_name = "android.permission.INTERNET"
+          permission_tag = "uses-permission"
+          already_added = any(
+              element.tag == permission_tag
+              and element.get(f"{{{android_ns}}}name") == permission_name
+              for element in root
+          )
+
+          if not already_added:
+              permission = ET.Element(permission_tag)
+              permission.set(f"{{{android_ns}}}name", permission_name)
+              root.insert(0, permission)
+
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+
+          # Fail immediately if the resulting manifest is not valid XML.
+          ET.parse(manifest)
+
+      - name: Download all 604 Mushaf page images
+        shell: python
+        run: |
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          folder = Path("assets/mushaf")
+          folder.mkdir(parents=True, exist_ok=True)
+          base = "https://raw.githubusercontent.com/Miftah-Fentaw/Quran_webp/main/png/{}.png"
+
+          for page in range(1, 605):
+              destination = folder / f"{page}.png"
+              url = base.format(page)
+              for attempt in range(4):
+                  try:
+                      request = urllib.request.Request(url, headers={"User-Agent": "BSHAR-Quran-Builder"})
+                      with urllib.request.urlopen(request, timeout=45) as response:
+                          data = response.read()
+                      if len(data) < 1000 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                          raise RuntimeError(f"Invalid image for page {page}")
+                      destination.write_bytes(data)
+                      break
+                  except Exception:
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 + attempt * 2)
+              if page % 50 == 0:
+                  print(f"Downloaded {page}/604 pages")
+
+          if len(list(folder.glob("*.png"))) != 604:
+              raise RuntimeError("The Mushaf must contain exactly 604 page images")
+
+          license_url = "https://raw.githubusercontent.com/Miftah-Fentaw/Quran-Images/main/LICENSE"
+          license_request = urllib.request.Request(license_url, headers={"User-Agent": "BSHAR-Quran-Builder"})
+          with urllib.request.urlopen(license_request, timeout=30) as response:
+              Path("MUSHAF_IMAGES_LICENSE.txt").write_bytes(response.read())
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart source
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BSHAR-Quran-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
